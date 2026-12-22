@@ -1,0 +1,288 @@
+-- CLEAN OLD VERSION
+drop policy if exists proof_upload on storage.objects;
+drop policy if exists proof_view on storage.objects;
+drop table if exists votes, turns, players, rooms, templates, spots cascade;
+drop function if exists is_member(uuid), new_turn(uuid,uuid), create_room(text,text,text),
+  join_room(text,text), start_game(uuid), submit_proof(uuid,text), skip_turn(uuid),
+  finalize(uuid), vote(uuid,text,boolean,text), remove_player(uuid,uuid),
+  write_boss(uuid,text) cascade;
+
+-- TABLES
+create table rooms (
+  id uuid primary key default gen_random_uuid(),
+  code text unique not null,
+  host uuid not null,
+  theme text not null,
+  place text not null,
+  status text not null default 'lobby',
+  winner uuid,
+  created_at timestamptz default now()
+);
+create table players (
+  room_id uuid references rooms on delete cascade,
+  user_id uuid,
+  name text not null check (char_length(name) between 1 and 20),
+  score int not null default 0,
+  joined_at timestamptz default now(),
+  primary key (room_id, user_id)
+);
+create table turns (
+  id uuid primary key default gen_random_uuid(),
+  room_id uuid not null,
+  user_id uuid not null,
+  challenge text not null,
+  status text not null default 'open',
+  proof_path text,
+  note text,
+  fast boolean not null default false,
+  rejects int not null default 0,
+  boss boolean not null default false,
+  created_at timestamptz default now(),
+  foreign key (room_id, user_id) references players on delete cascade
+);
+create table votes (
+  turn_id uuid references turns on delete cascade,
+  voter uuid,
+  primary key (turn_id, voter)
+);
+create table templates (theme text, body text);
+create table spots (place text, spot text);
+
+-- CHALLENGES
+insert into templates values
+('horror','Video: something invisible is following you near {spot}. Show the moment you notice it'),
+('horror','Photo: create a "last picture ever taken" at {spot}, with a mystery shadow behind you'),
+('horror','Video: an object at {spot} is cursed. Warn the next owner'),
+('horror','Video: you are a ghost who is upset that nobody at {spot} can see you'),
+('horror','Photo: make a horror movie poster at {spot} with a title written on paper'),
+('horror','Video: film a found-footage clip of your escape from {spot}'),
+('horror','Video: slowly turn into a zombie while calmly describing {spot}'),
+('horror','Photo: leave a mysterious warning note at {spot}, then remove it after the shot'),
+('horror','Video: interview a monster living at {spot}. You play both roles'),
+('horror','Video: make spooky sound effects with your mouth to turn {spot} into a haunted place'),
+('funny','Video: propose to an object at {spot} with a dramatic speech'),
+('funny','Video: commentate on {spot} as if it is a cricket final'),
+('funny','Video: you are a tour guide and {spot} is a world-famous wonder'),
+('funny','Video: have a serious breakup conversation with something at {spot}'),
+('funny','Photo: create a luxury perfume advertisement at {spot}'),
+('funny','Video: give a cooking show lesson at {spot} using imaginary ingredients'),
+('funny','Photo: recreate a royal family portrait at {spot} with objects as your family'),
+('funny','Video: do a slow-motion hero entry at {spot} with your own background music'),
+('funny','Video: report the weather at {spot} during an imaginary storm'),
+('funny','Video: act as a baby, a boss and a grandparent reacting to {spot}'),
+('detective','Photo: find 3 clues at {spot} and arrange them as evidence'),
+('detective','Video: a samosa has vanished. Explain your top suspect at {spot}'),
+('detective','Photo: make a WANTED poster for an object and display it at {spot}'),
+('detective','Video: question a silent witness (any object) at {spot}'),
+('detective','Video: reveal the culprit at {spot} with a dramatic final twist'),
+('detective','Photo: go undercover at {spot} with a disguise made from things you have'),
+('detective','Video: record a secret agent message hidden in a normal sentence at {spot}'),
+('detective','Photo: capture something at {spot} that looks like a face and name the suspect'),
+('detective','Video: sneak past imaginary laser beams near {spot}'),
+('detective','Video: tell a 20-second mystery using 3 things you can see at {spot}');
+
+insert into spots values
+('office','your desk'),('office','the pantry'),('office','the meeting room'),
+('office','the printer'),('office','the entrance'),('office','the notice board'),
+('house','the kitchen'),('house','the sofa'),('house','your bedroom door'),
+('house','the balcony door'),('house','the bookshelf'),('house','the dining table'),
+('public','a park bench'),('public','a large tree'),('public','a signboard'),
+('public','a garden path'),('public','a fountain or lawn'),('public','an empty corner of a park');
+
+-- SECURITY
+create function is_member(r uuid) returns boolean
+language sql security definer set search_path = public stable as
+$$ select exists(select 1 from players where room_id = r and user_id = auth.uid()) $$;
+
+alter table rooms enable row level security;
+alter table players enable row level security;
+alter table turns enable row level security;
+alter table votes enable row level security;
+alter table templates enable row level security;
+alter table spots enable row level security;
+
+create policy p1 on rooms for select to authenticated using (is_member(id));
+create policy p2 on players for select to authenticated using (is_member(room_id));
+create policy p3 on turns for select to authenticated using (is_member(room_id));
+create policy p4 on votes for select to authenticated using (voter = auth.uid());
+create policy p5 on templates for select to authenticated using (true);
+create policy p6 on spots for select to authenticated using (true);
+grant select on rooms, players, turns, votes, templates, spots to authenticated;
+
+-- GAME LOGIC
+create function new_turn(r uuid, u uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare c text; rm rooms;
+begin
+  if (select score from players where room_id=r and user_id=u) = 6 then
+    insert into turns(room_id,user_id,challenge,status,boss)
+    values (r,u,'A friend is writing your Boss challenge','boss',true);
+    return;
+  end if;
+  select * into rm from rooms where id = r;
+  select replace(t.body,'{spot}',s.spot) into c
+    from templates t, spots s
+   where t.theme = rm.theme and s.place = rm.place
+     and replace(t.body,'{spot}',s.spot) not in
+         (select challenge from turns where room_id = r and user_id = u)
+   order by random() limit 1;
+  if c is null then raise exception 'No challenges left'; end if;
+  insert into turns(room_id,user_id,challenge) values (r,u,c);
+end $$;
+
+create function create_room(p_name text, p_theme text, p_place text) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare r uuid;
+begin
+  if auth.uid() is null then raise exception 'Not signed in'; end if;
+  if not exists(select 1 from templates where theme=p_theme)
+     or not exists(select 1 from spots where place=p_place)
+  then raise exception 'Invalid theme or place'; end if;
+  insert into rooms(code,host,theme,place)
+  values (upper(substr(md5(gen_random_uuid()::text),1,6)),auth.uid(),p_theme,p_place)
+  returning id into r;
+  insert into players(room_id,user_id,name) values (r,auth.uid(),p_name);
+  return r;
+end $$;
+
+create function join_room(p_code text, p_name text) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare rm rooms;
+begin
+  if auth.uid() is null then raise exception 'Not signed in'; end if;
+  select * into rm from rooms where code = upper(trim(p_code)) for update;
+  if rm.id is null then raise exception 'Room not found'; end if;
+  if is_member(rm.id) then return rm.id; end if;
+  if rm.status <> 'lobby' then raise exception 'Game already started'; end if;
+  if (select count(*) from players where room_id=rm.id) >= 9
+  then raise exception 'Room is full (9 players)'; end if;
+  insert into players(room_id,user_id,name) values (rm.id,auth.uid(),p_name);
+  return rm.id;
+end $$;
+
+create function start_game(r uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare rm rooms; p record;
+begin
+  select * into rm from rooms where id=r for update;
+  if rm.host is distinct from auth.uid() or rm.status <> 'lobby'
+  then raise exception 'Only the host can start'; end if;
+  if (select count(*) from players where room_id=r) < 2
+  then raise exception 'Need at least 2 players'; end if;
+  update rooms set status='playing' where id=r;
+  for p in select user_id from players where room_id=r loop
+    perform new_turn(r,p.user_id);
+  end loop;
+end $$;
+
+create function submit_proof(p_turn uuid, p_path text) returns void
+language plpgsql security definer set search_path = public as $$
+declare t turns;
+begin
+  select * into t from turns where id=p_turn for update;
+  if t.user_id is distinct from auth.uid() or t.status <> 'open'
+     or p_path not like t.room_id::text || '/' || auth.uid()::text || '/%'
+     or (select status from rooms where id=t.room_id) <> 'playing'
+  then raise exception 'Cannot submit'; end if;
+  update turns set status='pending', proof_path=p_path, note=null,
+         fast = (now() - t.created_at <= interval '3 minutes')
+   where id=p_turn;
+end $$;
+
+create function skip_turn(p_turn uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare t turns;
+begin
+  select * into t from turns where id=p_turn for update;
+  if t.user_id is distinct from auth.uid() or t.status <> 'open'
+     or (select status from rooms where id=t.room_id) <> 'playing'
+  then raise exception 'Cannot skip'; end if;
+  update turns set status='skipped' where id=p_turn;
+  perform new_turn(t.room_id,t.user_id);
+end $$;
+
+create function finalize(p_turn uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare t turns; n int; s int;
+begin
+  select * into t from turns where id=p_turn;
+  if t.status <> 'pending' then return; end if;
+  select count(*)-1 into n from players where room_id=t.room_id;
+  if (select count(*) from votes where turn_id=p_turn) < n then return; end if;
+  update turns set status='approved' where id=p_turn;
+  update players set score=score+1
+   where room_id=t.room_id and user_id=t.user_id returning score into s;
+  if s >= 7 then
+    update rooms set status='finished', winner=t.user_id where id=t.room_id;
+  else
+    perform new_turn(t.room_id,t.user_id);
+  end if;
+end $$;
+
+create function vote(p_turn uuid, p_path text, p_ok boolean, p_note text) returns void
+language plpgsql security definer set search_path = public as $$
+declare t turns; rm rooms;
+begin
+  select * into t from turns where id=p_turn;
+  select * into rm from rooms where id=t.room_id for update;
+  select * into t from turns where id=p_turn;
+  if not is_member(t.room_id) or t.user_id = auth.uid() or rm.status <> 'playing'
+     or t.status <> 'pending' or t.proof_path is distinct from p_path
+  then raise exception 'Cannot vote on this'; end if;
+  if p_ok then
+    insert into votes values (p_turn,auth.uid()) on conflict do nothing;
+    perform finalize(p_turn);
+  else
+    delete from votes where turn_id=p_turn;
+    update turns set status='open', proof_path=null, note=left(p_note,100),
+           rejects=rejects+1 where id=p_turn;
+  end if;
+end $$;
+
+create function write_boss(p_turn uuid, p_text text) returns void
+language plpgsql security definer set search_path = public as $$
+declare t turns;
+begin
+  select * into t from turns where id=p_turn for update;
+  if not is_member(t.room_id) or t.user_id = auth.uid() or t.status <> 'boss'
+     or (select status from rooms where id=t.room_id) <> 'playing'
+  then raise exception 'Someone already wrote it, or you cannot'; end if;
+  if p_text is null or char_length(trim(p_text)) not between 5 and 200
+  then raise exception 'Write 5 to 200 characters'; end if;
+  update turns set challenge=trim(p_text), status='open', created_at=now()
+   where id=p_turn;
+end $$;
+
+create function remove_player(r uuid, u uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare rm rooms; t record;
+begin
+  select * into rm from rooms where id=r for update;
+  if rm.host is distinct from auth.uid() or u = rm.host
+  then raise exception 'Only the host can remove others'; end if;
+  if rm.status='playing' and (select count(*) from players where room_id=r) <= 2
+  then raise exception 'At least 2 players are needed'; end if;
+  delete from votes where voter=u and turn_id in (select id from turns where room_id=r);
+  delete from players where room_id=r and user_id=u;
+  for t in select id from turns where room_id=r and status='pending' loop
+    if (select status from rooms where id=r)='playing' then perform finalize(t.id); end if;
+  end loop;
+end $$;
+
+revoke execute on function new_turn(uuid,uuid), finalize(uuid) from public, anon, authenticated;
+grant execute on function is_member(uuid), create_room(text,text,text), join_room(text,text),
+  start_game(uuid), submit_proof(uuid,text), skip_turn(uuid), write_boss(uuid,text),
+  vote(uuid,text,boolean,text), remove_player(uuid,uuid) to authenticated;
+
+-- PRIVATE PHOTO/VIDEO STORAGE
+insert into storage.buckets (id,name,public,file_size_limit,allowed_mime_types)
+values ('proofs','proofs',false,20971520,array['image/*','video/*'])
+on conflict (id) do nothing;
+
+create policy proof_upload on storage.objects for insert to authenticated
+with check (bucket_id='proofs'
+  and public.is_member(((storage.foldername(name))[1])::uuid)
+  and (storage.foldername(name))[2] = auth.uid()::text);
+
+create policy proof_view on storage.objects for select to authenticated
+using (bucket_id='proofs' and public.is_member(((storage.foldername(name))[1])::uuid));
